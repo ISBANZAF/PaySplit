@@ -8,11 +8,10 @@ Create Date: 2026-12-09 23:27:01.120822
 
 from typing import Sequence, Union
 
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 
-# revision identifiers, used by Alembic.
 revision: str = "973079b1f4a1"
 down_revision: Union[str, Sequence[str], None] = "ecccc250ae67"
 branch_labels: Union[str, Sequence[str], None] = None
@@ -20,32 +19,27 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    """Add transfer tracking fields."""
+    bind = op.get_bind()
+    existing = {
+        column["name"]
+        for column in sa.inspect(bind).get_columns("transactions")
+    }
 
-    with op.batch_alter_table("transactions", schema=None) as batch_op:
-        batch_op.add_column(
-            sa.Column("provider_status", sa.String(length=50), nullable=True)
-        )
-        batch_op.add_column(
-            sa.Column("provider_message", sa.String(length=500), nullable=True)
-        )
-        batch_op.add_column(
-            sa.Column("initiated_at", sa.DateTime(timezone=True), nullable=True)
-        )
-        batch_op.add_column(
-            sa.Column("settled_at", sa.DateTime(timezone=True), nullable=True)
-        )
-        batch_op.add_column(
-            sa.Column("failed_at", sa.DateTime(timezone=True), nullable=True)
-        )
+    columns = [
+        ("provider_status", sa.String(length=50)),
+        ("provider_message", sa.String(length=500)),
+        ("initiated_at", sa.DateTime(timezone=True)),
+        ("settled_at", sa.DateTime(timezone=True)),
+        ("failed_at", sa.DateTime(timezone=True)),
+    ]
+
+    for name, column_type in columns:
+        if name not in existing:
+            op.add_column(
+                "transactions",
+                sa.Column(name, column_type, nullable=True),
+            )
 
 
 def downgrade() -> None:
-    """Remove transfer tracking fields."""
-
-    with op.batch_alter_table("transactions", schema=None) as batch_op:
-        batch_op.drop_column("failed_at")
-        batch_op.drop_column("settled_at")
-        batch_op.drop_column("initiated_at")
-        batch_op.drop_column("provider_message")
-        batch_op.drop_column("provider_status")
+    pass
