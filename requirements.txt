@@ -18,6 +18,7 @@ psycopg[binary]>=3.2,<4.0
 python-jose[cryptography]>=3.3,<4.0
 passlib[bcrypt]>=1.7.4,<2.0
 bcrypt>=4.0,<4.1
+pwdlib[argon2]>=0.2.1
 cryptography>=43.0
 
 # HTTP and payment integrations
