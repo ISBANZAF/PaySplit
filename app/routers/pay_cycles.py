@@ -36,6 +36,7 @@ def format_pay_cycle(cycle):
         "id": cycle.id,
         "gross_income_kobo": cycle.gross_income_kobo,
         "status": cycle.status,
+        "rejection_reason": cycle.rejection_reason,
         "created_at": cycle.created_at,
         "executed_at": cycle.executed_at,
         "total_allocated_kobo": allocated,
@@ -93,7 +94,10 @@ def validate_pay_cycle_ledger(db: Session, pay_cycle_id: int):
     if any(entry.amount_kobo <= 0 for entry in entries):
         raise HTTPException(
             status_code=500,
-            detail="Ledger validation failed: ledger amounts must be positive.",
+            detail=(
+                "Ledger validation failed: "
+                "ledger amounts must be positive."
+            ),
         )
 
     total_debits = sum(
@@ -112,7 +116,10 @@ def validate_pay_cycle_ledger(db: Session, pay_cycle_id: int):
         raise HTTPException(
             status_code=500,
             detail={
-                "message": "Ledger is unbalanced. Pay cycle was not committed.",
+                "message": (
+                    "Ledger is unbalanced. "
+                    "Pay cycle was not committed."
+                ),
                 "total_debits_kobo": total_debits,
                 "total_credits_kobo": total_credits,
             },
@@ -215,13 +222,15 @@ def process_confirmed_payment(
     payment_reference: str,
 ):
     """
-    Processes an incoming payment already verified by Monnify.
+    Process an incoming payment already verified by Monnify.
 
-    This records the incoming payment and creates pending allocations.
-    It does not initiate real bank transfers.
+    The incoming payment is always recorded once verified.
 
-    Unverified bank destinations may have pending allocations, but
-    they must be rejected by the actual payout executor.
+    If the configured allocations exceed the received amount,
+    the entire split is rejected. No beneficiary transactions
+    are created, and the full amount remains in user_available.
+
+    This function does not initiate real bank transfers.
     """
 
     if gross_income_kobo <= 0:
@@ -246,26 +255,64 @@ def process_confirmed_payment(
         if existing.gross_income_kobo != gross_income_kobo:
             raise HTTPException(
                 status_code=409,
-                detail="Payment reference already exists with a different amount.",
+                detail=(
+                    "Payment reference already exists "
+                    "with a different amount."
+                ),
             )
 
         return existing
 
     rules = get_user_active_rules(db, user.id)
-    result = calculate_split(gross_income_kobo, rules)
+
+    # Calculate without raising when allocations exceed income.
+    # In that case, the result contains zero allocations.
+    result = calculate_split(
+        gross_income_kobo,
+        rules,
+        reject_if_insufficient=False,
+    )
+
+    split_rejected = not result["sufficient"]
+    has_allocations = bool(result["allocations"])
 
     try:
+        if split_rejected:
+            cycle_status = PayCycleStatus.REJECTED
+            rejection_reason = (
+                "Insufficient income: configured allocations require "
+                f"{result['required_total_kobo']} kobo, but only "
+                f"{gross_income_kobo} kobo was received. "
+                "No allocations were made."
+            )
+
+        elif has_allocations:
+            cycle_status = PayCycleStatus.PROCESSING
+            rejection_reason = None
+
+        else:
+            # No active rules, or all percentage allocations rounded
+            # down to zero. No outgoing transfers are necessary.
+            cycle_status = PayCycleStatus.COMPLETED
+            rejection_reason = None
+
         cycle = PayCycle(
             user_id=user.id,
             gross_income_kobo=gross_income_kobo,
             idempotency_key=payment_reference,
-            status=PayCycleStatus.PROCESSING,
+            status=cycle_status,
+            rejection_reason=rejection_reason,
+            executed_at=(
+                datetime.now(timezone.utc)
+                if split_rejected or not has_allocations
+                else None
+            ),
         )
 
         db.add(cycle)
         db.flush()
 
-        # Record confirmed incoming payment.
+        # Record the complete, provider-confirmed incoming payment.
         db.add_all([
             LedgerEntry(
                 pay_cycle_id=cycle.id,
@@ -283,42 +330,45 @@ def process_confirmed_payment(
             ),
         ])
 
-        # Create pending allocations.
-        # No outgoing bank transfer is initiated here.
-        for allocation in result["allocations"]:
-            transaction = Transaction(
-                pay_cycle_id=cycle.id,
-                destination_id=allocation["destination_id"],
-                amount_kobo=allocation["amount_kobo"],
-                status=TransactionStatus.PENDING,
-                idempotency_key=(
-                    f"paycycle-{cycle.id}-rule-{allocation['rule_id']}"
-                ),
-                provider_reference=None,
-            )
-
-            db.add(transaction)
-            db.flush()
-
-            db.add_all([
-                LedgerEntry(
+        # Create beneficiary transactions only when the entire
+        # allocation can be satisfied.
+        if not split_rejected:
+            for allocation in result["allocations"]:
+                transaction = Transaction(
                     pay_cycle_id=cycle.id,
-                    transaction_id=transaction.id,
-                    account_code="user_available",
-                    direction=LedgerDirection.DEBIT,
+                    destination_id=allocation["destination_id"],
                     amount_kobo=allocation["amount_kobo"],
-                ),
-                LedgerEntry(
-                    pay_cycle_id=cycle.id,
-                    transaction_id=transaction.id,
-                    account_code=(
-                        f"destination:{allocation['destination_id']}"
+                    status=TransactionStatus.PENDING,
+                    idempotency_key=(
+                        f"paycycle-{cycle.id}-rule-{allocation['rule_id']}"
                     ),
-                    direction=LedgerDirection.CREDIT,
-                    amount_kobo=allocation["amount_kobo"],
-                ),
-            ])
+                    provider_reference=None,
+                )
 
+                db.add(transaction)
+                db.flush()
+
+                db.add_all([
+                    LedgerEntry(
+                        pay_cycle_id=cycle.id,
+                        transaction_id=transaction.id,
+                        account_code="user_available",
+                        direction=LedgerDirection.DEBIT,
+                        amount_kobo=allocation["amount_kobo"],
+                    ),
+                    LedgerEntry(
+                        pay_cycle_id=cycle.id,
+                        transaction_id=transaction.id,
+                        account_code=(
+                            f"destination:{allocation['destination_id']}"
+                        ),
+                        direction=LedgerDirection.CREDIT,
+                        amount_kobo=allocation["amount_kobo"],
+                    ),
+                ])
+
+        # For a rejected split, there are no allocation entries.
+        # The incoming credit therefore remains entirely available.
         validate_pay_cycle_ledger(db, cycle.id)
 
         db.commit()
@@ -339,7 +389,10 @@ def process_confirmed_payment(
             if existing.gross_income_kobo != gross_income_kobo:
                 raise HTTPException(
                     status_code=409,
-                    detail="Payment reference already exists with a different amount.",
+                    detail=(
+                        "Payment reference already exists "
+                        "with a different amount."
+                    ),
                 )
 
             return existing
@@ -375,7 +428,10 @@ def process_salary(
         if existing.gross_income_kobo != data.gross_income_kobo:
             raise HTTPException(
                 status_code=409,
-                detail="This idempotency key was already used with a different salary amount.",
+                detail=(
+                    "This idempotency key was already used "
+                    "with a different salary amount."
+                ),
             )
 
         return format_pay_cycle(existing)
@@ -389,7 +445,11 @@ def process_salary(
         current_user.id,
     )
 
-    result = calculate_split(data.gross_income_kobo, rules)
+    # Manual simulation retains strict insufficient-allocation behavior.
+    result = calculate_split(
+        data.gross_income_kobo,
+        rules,
+    )
 
     try:
         cycle = PayCycle(
@@ -478,14 +538,20 @@ def process_salary(
             if existing.gross_income_kobo != data.gross_income_kobo:
                 raise HTTPException(
                     status_code=409,
-                    detail="This idempotency key was already used with a different salary amount.",
+                    detail=(
+                        "This idempotency key was already used "
+                        "with a different salary amount."
+                    ),
                 )
 
             return format_pay_cycle(existing)
 
         raise HTTPException(
             status_code=409,
-            detail="The salary request could not be created because of a database conflict.",
+            detail=(
+                "The salary request could not be created "
+                "because of a database conflict."
+            ),
         )
 
     except Exception:

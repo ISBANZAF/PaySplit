@@ -1,5 +1,6 @@
 
 from datetime import datetime
+
 from pydantic import BaseModel, Field
 
 
@@ -22,6 +23,7 @@ class PayCycleResponse(BaseModel):
     id: int
     gross_income_kobo: int
     status: str
+    rejection_reason: str | None = None
     created_at: datetime
     executed_at: datetime | None
     total_allocated_kobo: int

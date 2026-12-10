@@ -38,6 +38,7 @@ class PayCycleStatus(str, Enum):
     PROCESSING = "processing"
     COMPLETED = "completed"
     FAILED = "failed"
+    REJECTED = "rejected"
 
 
 class TransactionStatus(str, Enum):
@@ -278,6 +279,11 @@ class PayCycle(Base):
         nullable=False
     )
 
+    rejection_reason: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=current_time,
@@ -344,32 +350,26 @@ class Transaction(Base):
         String(150), nullable=True, unique=True
     )
 
-    # Latest status reported by Monnify.
     provider_status: Mapped[str | None] = mapped_column(
         String(50), nullable=True
     )
 
-    # Latest provider message. Do not store OTPs or credentials here.
     provider_message: Mapped[str | None] = mapped_column(
         String(500), nullable=True
     )
 
-    # Time the outgoing transfer was submitted to Monnify.
     initiated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 
-    # Only populated after successful settlement is confirmed.
     settled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 
-    # Only populated after a confirmed transfer failure.
     failed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 
-    # Only populated after Monnify confirms a transfer reversal.
     reversed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

@@ -16,6 +16,7 @@ from app.database.models import (
     Destination,
     DestinationType,
     PayCycle,
+    PayCycleStatus,
     Transaction,
     LedgerEntry,
     LedgerDirection,
@@ -71,7 +72,6 @@ def test_environment():
         user_id = user.id
         destination_id = destination.id
 
-        # Keep a detached user object for the authentication override.
         db.expunge(user)
 
     def override_get_db():
@@ -140,6 +140,7 @@ def test_salary_processing_creates_successful_allocation(
     assert data["total_allocated_kobo"] == 3000000
     assert data["remaining_kobo"] == 7000000
     assert data["status"] == "completed"
+    assert data["rejection_reason"] is None
 
     assert len(data["transactions"]) == 1
 
@@ -283,3 +284,155 @@ def test_salary_processing_rejects_allocations_above_income(
     )
 
     assert response.status_code == 422
+
+
+def test_confirmed_payment_rejects_entire_split_but_records_full_income(
+    test_environment,
+    monkeypatch,
+):
+    _, TestingSessionLocal, user_id, destination_id = test_environment
+
+    rule = SimpleNamespace(
+        id=1,
+        destination_id=destination_id,
+        rule_type=RuleType.FIXED,
+        fixed_amount_kobo=12000000,
+        percentage_basis_points=None,
+        priority=1,
+        is_active=True,
+    )
+
+    monkeypatch.setattr(
+        pay_cycles,
+        "get_user_active_rules",
+        lambda db, current_user_id: [rule],
+    )
+
+    gross_income_kobo = 10000000
+    payment_reference = "confirmed-payment-001"
+
+    with TestingSessionLocal() as db:
+        user = db.get(User, user_id)
+
+        cycle = pay_cycles.process_confirmed_payment(
+            db=db,
+            user=user,
+            gross_income_kobo=gross_income_kobo,
+            payment_reference=payment_reference,
+        )
+
+        data = pay_cycles.format_pay_cycle(cycle)
+
+        assert cycle.status == PayCycleStatus.REJECTED
+        assert cycle.rejection_reason is not None
+        assert "12000000 kobo" in cycle.rejection_reason
+        assert "10000000 kobo" in cycle.rejection_reason
+
+        assert data["gross_income_kobo"] == gross_income_kobo
+        assert data["total_allocated_kobo"] == 0
+        assert data["remaining_kobo"] == gross_income_kobo
+        assert data["transactions"] == []
+
+        entries = db.scalars(
+            select(LedgerEntry).where(
+                LedgerEntry.pay_cycle_id == cycle.id
+            )
+        ).all()
+
+        assert len(entries) == 2
+
+        debit = next(
+            entry for entry in entries
+            if entry.direction == LedgerDirection.DEBIT
+        )
+
+        credit = next(
+            entry for entry in entries
+            if entry.direction == LedgerDirection.CREDIT
+        )
+
+        assert debit.account_code == "external_salary_source"
+        assert credit.account_code == "user_available"
+
+        assert debit.amount_kobo == gross_income_kobo
+        assert credit.amount_kobo == gross_income_kobo
+
+        assert debit.amount_kobo == credit.amount_kobo
+
+        transaction_count = db.scalar(
+            select(func.count()).select_from(Transaction).where(
+                Transaction.pay_cycle_id == cycle.id
+            )
+        )
+
+        assert transaction_count == 0
+
+
+def test_repeated_rejected_confirmed_payment_does_not_duplicate_records(
+    test_environment,
+    monkeypatch,
+):
+    _, TestingSessionLocal, user_id, destination_id = test_environment
+
+    rule = SimpleNamespace(
+        id=1,
+        destination_id=destination_id,
+        rule_type=RuleType.FIXED,
+        fixed_amount_kobo=12000000,
+        percentage_basis_points=None,
+        priority=1,
+        is_active=True,
+    )
+
+    monkeypatch.setattr(
+        pay_cycles,
+        "get_user_active_rules",
+        lambda db, current_user_id: [rule],
+    )
+
+    gross_income_kobo = 10000000
+    payment_reference = "confirmed-payment-002"
+
+    with TestingSessionLocal() as db:
+        user = db.get(User, user_id)
+
+        first = pay_cycles.process_confirmed_payment(
+            db=db,
+            user=user,
+            gross_income_kobo=gross_income_kobo,
+            payment_reference=payment_reference,
+        )
+
+        first_cycle_id = first.id
+
+        second = pay_cycles.process_confirmed_payment(
+            db=db,
+            user=user,
+            gross_income_kobo=gross_income_kobo,
+            payment_reference=payment_reference,
+        )
+
+        assert second.id == first_cycle_id
+        assert second.status == PayCycleStatus.REJECTED
+
+        cycle_count = db.scalar(
+            select(func.count()).select_from(PayCycle).where(
+                PayCycle.user_id == user_id
+            )
+        )
+
+        transaction_count = db.scalar(
+            select(func.count()).select_from(Transaction).where(
+                Transaction.pay_cycle_id == first_cycle_id
+            )
+        )
+
+        ledger_count = db.scalar(
+            select(func.count()).select_from(LedgerEntry).where(
+                LedgerEntry.pay_cycle_id == first_cycle_id
+            )
+        )
+
+        assert cycle_count == 1
+        assert transaction_count == 0
+        assert ledger_count == 2
